@@ -5,8 +5,11 @@
 // accurate geolocation accordingly.
 
 const EVENT_HOLDER = document.documentElement;
+const EVENT_TO_HANDLER = "gs-to-handler";
+const EVENT_FROM_HANDLER = "gs-from-handler";
 
 const BrowserAPI = typeof browser !== "undefined" ? browser : chrome;
+const eventListeners = new Map();
 
 function ParseEventDetail(event) {
 	if (typeof event.detail !== "string") {
@@ -21,8 +24,47 @@ function ParseEventDetail(event) {
 	}
 }
 
-function CreateEvent(name, detail) {
-	return new CustomEvent(name, { detail: JSON.stringify(detail) });
+function CreateEvent(eventId, eventType, detail) {
+	return new CustomEvent(eventId, {
+		detail: JSON.stringify({ ...detail, eventType }),
+	});
+}
+
+function SendEvent(eventId, eventType, detail) {
+	EVENT_HOLDER.dispatchEvent(CreateEvent(eventId, eventType, detail));
+}
+
+function DispatchRegisteredEvent(event) {
+	const detail = ParseEventDetail(event);
+	const listeners = detail && eventListeners.get(detail.eventType);
+
+	if (!listeners) {
+		return;
+	}
+
+	for (const listener of [...listeners]) {
+		listener(event, detail);
+	}
+}
+
+EVENT_HOLDER.addEventListener(EVENT_TO_HANDLER, DispatchRegisteredEvent);
+
+function ListenForEvent(eventType, listener) {
+	let listeners = eventListeners.get(eventType);
+
+	if (!listeners) {
+		listeners = new Set();
+		eventListeners.set(eventType, listeners);
+	}
+
+	listeners.add(listener);
+	return () => {
+		listeners.delete(listener);
+
+		if (listeners.size === 0) {
+			eventListeners.delete(eventType);
+		}
+	};
 }
 
 async function getActualPosition() {
@@ -65,40 +107,29 @@ BrowserAPI.runtime.onMessage.addListener((message) => {
 		return;
 	}
 
-	const responseListener = (event) => {
-		const detail = ParseEventDetail(event);
+	let removeListener;
+	removeListener = ListenForEvent(
+		"map-response",
+		(_event, detail) => {
+			if (detail.requestId !== message.requestId) {
+				return;
+			}
 
-		if (detail?.requestId !== message.requestId) {
-			return;
-		}
-
-		EVENT_HOLDER.removeEventListener(
-			"gs-map-response",
-			responseListener,
-		);
-		BrowserAPI.runtime.sendMessage({
-			type: "gs-map-response",
-			requestId: message.requestId,
-			...detail,
-		});
-	};
-
-	EVENT_HOLDER.addEventListener(
-		"gs-map-response",
-		responseListener,
+			const { eventType: _eventType, ...responseDetail } = detail;
+			removeListener();
+			BrowserAPI.runtime.sendMessage({
+				type: "gs-map-response",
+				requestId: message.requestId,
+				...responseDetail,
+			});
+		},
 	);
-	EVENT_HOLDER.dispatchEvent(
-		CreateEvent("gs-map-request", { requestId: message.requestId }),
-	);
+	SendEvent(EVENT_FROM_HANDLER, "map-request", {
+		requestId: message.requestId,
+	});
 });
 
-EVENT_HOLDER.addEventListener("gs-permission-request", async (e) => {
-	const detail = ParseEventDetail(e);
-
-	if (!detail) {
-		return;
-	}
-
+ListenForEvent("permission-request", async (_event, detail) => {
 	const config = await BrowserAPI.storage.local.get(["enabled"]);
 	let state = "denied";
 
@@ -117,12 +148,10 @@ EVENT_HOLDER.addEventListener("gs-permission-request", async (e) => {
 		}
 	}
 
-	EVENT_HOLDER.dispatchEvent(
-		CreateEvent("gs-permission-response", {
-			permissionRequestId: detail.permissionRequestId,
-			state,
-		}),
-	);
+	SendEvent(EVENT_FROM_HANDLER, "permission-response", {
+		permissionRequestId: detail.permissionRequestId,
+		state,
+	});
 });
 
 function executeNativeGeolocation(method, args) {
@@ -153,13 +182,7 @@ function executeNativeGeolocation(method, args) {
 	}
 }
 
-EVENT_HOLDER.addEventListener("gs-validation-request", (e) => {
-	const detail = ParseEventDetail(e);
-
-	if (!detail) {
-		return;
-	}
-
+ListenForEvent("validation-request", (_event, detail) => {
 	const { validationId, method, args } = detail;
 	const success = () => {};
 	const fail = () => {};
@@ -212,18 +235,13 @@ EVENT_HOLDER.addEventListener("gs-validation-request", (e) => {
 		};
 	}
 
-	EVENT_HOLDER.dispatchEvent(
-		CreateEvent("gs-validation-response", { validationId, error }),
-	);
+	SendEvent(EVENT_FROM_HANDLER, "validation-response", {
+		validationId,
+		error,
+	});
 });
 
-EVENT_HOLDER.addEventListener("gs-request-cpos", async (e) => {
-	const detail = ParseEventDetail(e);
-
-	if (!detail) {
-		return;
-	}
-
+ListenForEvent("request-cpos", async (_event, detail) => {
 	let data;
 	let error;
 
@@ -250,22 +268,14 @@ EVENT_HOLDER.addEventListener("gs-request-cpos", async (e) => {
 		};
 	}
 
-	EVENT_HOLDER.dispatchEvent(
-		CreateEvent("gs-response-cpos", {
-			requestId: detail.requestId,
-			detail: data,
-			error,
-		}),
-	);
+	SendEvent(EVENT_FROM_HANDLER, "response-cpos", {
+		requestId: detail.requestId,
+		detail: data,
+		error,
+	});
 });
 
-EVENT_HOLDER.addEventListener("gs-request-watchpos", async (e) => {
-	const detail = ParseEventDetail(e);
-
-	if (!detail) {
-		return;
-	}
-
+ListenForEvent("request-watchpos", async (_event, detail) => {
 	const { watcherId } = detail;
 	let error;
 
@@ -292,11 +302,9 @@ EVENT_HOLDER.addEventListener("gs-request-watchpos", async (e) => {
 		};
 	}
 
-	EVENT_HOLDER.dispatchEvent(
-		CreateEvent("gs-response-watchpos", {
-			watcherId,
-			detail: data,
-			error,
-		}),
-	);
+	SendEvent(EVENT_FROM_HANDLER, "response-watchpos", {
+		watcherId,
+		detail: data,
+		error,
+	});
 });

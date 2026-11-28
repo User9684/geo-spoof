@@ -5,11 +5,16 @@
 
 (() => {
 	const EVENT_HOLDER = document.documentElement;
+	const EVENT_TO_HANDLER = "gs-to-handler";
+	const EVENT_FROM_HANDLER = "gs-from-handler";
+
 	const isFirefox = /Firefox\//.test(navigator.userAgent);
 
+	const eventListeners = new Map();
 	const events = new Map();
 	const watchers = new Map();
 	const nativeFunctionSources = new WeakMap();
+
 	let activeFirefoxCallbackTrace = null;
 	let watcherIdCounter = 0;
 	let requestIdCounter = 0;
@@ -83,8 +88,47 @@
 		}
 	}
 
-	function CreateEvent(name, detail) {
-		return new CustomEvent(name, { detail: JSON.stringify(detail) });
+	function CreateEvent(eventId, eventType, detail) {
+		return new CustomEvent(eventId, {
+			detail: JSON.stringify({ ...detail, eventType }),
+		});
+	}
+
+	function SendEvent(eventId, eventType, detail) {
+		EVENT_HOLDER.dispatchEvent(CreateEvent(eventId, eventType, detail));
+	}
+
+	function DispatchRegisteredEvent(event) {
+		const detail = ParseEventDetail(event);
+		const listeners = detail && eventListeners.get(detail.eventType);
+
+		if (!listeners) {
+			return;
+		}
+
+		for (const listener of [...listeners]) {
+			listener(event, detail);
+		}
+	}
+
+	EVENT_HOLDER.addEventListener(EVENT_FROM_HANDLER, DispatchRegisteredEvent);
+
+	function ListenForEvent(eventType, listener) {
+		let listeners = eventListeners.get(eventType);
+
+		if (!listeners) {
+			listeners = new Set();
+			eventListeners.set(eventType, listeners);
+		}
+
+		listeners.add(listener);
+		return () => {
+			listeners.delete(listener);
+
+			if (listeners.size === 0) {
+				eventListeners.delete(eventType);
+			}
+		};
 	}
 
 	const originalFunctionToString = Function.prototype.toString;
@@ -190,30 +234,21 @@
 		const permissionRequestId = ++permissionRequestIdCounter;
 
 		return new Promise((resolve) => {
-			const listener = (event) => {
-				const detail = ParseEventDetail(event);
+			let removeListener;
+			removeListener = ListenForEvent(
+				"permission-response",
+				(_event, detail) => {
+					if (detail.permissionRequestId !== permissionRequestId) {
+						return;
+					}
 
-				if (
-					!detail
-					|| detail.permissionRequestId !== permissionRequestId
-				) {
-					return;
-				}
-
-				EVENT_HOLDER.removeEventListener(
-					"gs-permission-response",
-					listener,
-				);
-				resolve(createPermissionStatus(detail.state));
-			};
-
-			EVENT_HOLDER.addEventListener(
-				"gs-permission-response",
-				listener,
+					removeListener();
+					resolve(createPermissionStatus(detail.state));
+				},
 			);
-			EVENT_HOLDER.dispatchEvent(
-				CreateEvent("gs-permission-request", { permissionRequestId }),
-			);
+			SendEvent(EVENT_TO_HANDLER, "permission-request", {
+				permissionRequestId,
+			});
 		});
 	}
 
@@ -249,28 +284,23 @@
 				: argument,
 		);
 
-		const listener = (event) => {
-			const detail = ParseEventDetail(event);
+		let removeListener;
+		removeListener = ListenForEvent(
+			"validation-response",
+			(_event, detail) => {
+				if (detail.validationId !== validationId) {
+					return;
+				}
 
-			if (!detail || detail.validationId !== validationId) {
-				return;
-			}
-
-			validationError = detail.error;
-		};
-
-		EVENT_HOLDER.addEventListener(
-			"gs-validation-response",
-			listener,
-			{ once: true },
+				removeListener();
+				validationError = detail.error;
+			},
 		);
-		EVENT_HOLDER.dispatchEvent(
-			CreateEvent("gs-validation-request", {
-				validationId,
-				method,
-				args: validationArgs,
-			}),
-		);
+		SendEvent(EVENT_TO_HANDLER, "validation-request", {
+			validationId,
+			method,
+			args: validationArgs,
+		});
 
 		if (validationError) {
 			let error;
@@ -392,7 +422,6 @@
 			const [success, fail, options] = args;
 
 			const requestId = ++requestIdCounter;
-			const newEvent = CreateEvent("gs-request-cpos", { requestId, options });
 			const callbacks = { success, fail, timer: null, trueTrace };
 
 			if (Number.isFinite(options?.timeout)) {
@@ -418,7 +447,7 @@
 
 			events.set(requestId, callbacks);
 
-			EVENT_HOLDER.dispatchEvent(newEvent);
+			SendEvent(EVENT_TO_HANDLER, "request-cpos", { requestId, options });
 		},
 	);
 
@@ -432,10 +461,12 @@
 			const trueTrace = new Error().stack.toString();
 			const watcherId = ++watcherIdCounter;
 
-			const newEvent = CreateEvent("gs-request-watchpos", { watcherId, options });
 			watchers.set(watcherId, { success, fail, trueTrace });
 
-			EVENT_HOLDER.dispatchEvent(newEvent);
+			SendEvent(EVENT_TO_HANDLER, "request-watchpos", {
+				watcherId,
+				options,
+			});
 
 			return watcherId;
 		},
@@ -493,13 +524,7 @@
 		});
 	}
 
-	EVENT_HOLDER.addEventListener("gs-response-cpos", async (e) => {
-		const eventDetail = ParseEventDetail(e);
-
-		if (!eventDetail) {
-			return;
-		}
-
+	ListenForEvent("response-cpos", async (_event, eventDetail) => {
 		const { requestId, detail, error } = eventDetail;
 		const callbacks = events.get(requestId);
 
@@ -536,15 +561,9 @@
 		}
 	});
 
-	EVENT_HOLDER.addEventListener(
-		"gs-response-watchpos",
-		async (e) => {
-			const eventDetail = ParseEventDetail(e);
-
-			if (!eventDetail) {
-				return;
-			}
-
+	ListenForEvent(
+		"response-watchpos",
+		async (_event, eventDetail) => {
 			const { watcherId, detail, error } = eventDetail;
 
 			if (watchers.has(watcherId)) {
@@ -578,15 +597,9 @@
 	);
 
 	if (document.location?.pathname?.startsWith("/maps")) {
-		EVENT_HOLDER.addEventListener(
-			"gs-map-request",
-			async (e) => {
-				const eventDetail = ParseEventDetail(e);
-
-				if (!eventDetail) {
-					return;
-				}
-
+		ListenForEvent(
+			"map-request",
+			async (_event, eventDetail) => {
 				const path = document.location.pathname;
 				const split = path.split("@")[1]?.split(",");
 
@@ -594,21 +607,17 @@
 				const lng = parseFloat(split?.[1]);
 
 				if (Number.isFinite(lat) && Number.isFinite(lng)) {
-					EVENT_HOLDER.dispatchEvent(
-						CreateEvent("gs-map-response", {
-							requestId: eventDetail.requestId,
-							lat,
-							lng,
-						}),
-					);
+					SendEvent(EVENT_TO_HANDLER, "map-response", {
+						requestId: eventDetail.requestId,
+						lat,
+						lng,
+					});
 				}
 				else {
-					EVENT_HOLDER.dispatchEvent(
-						CreateEvent("gs-map-response", {
-							requestId: eventDetail.requestId,
-							error: "Invalid coordinates",
-						}),
-					);
+					SendEvent(EVENT_TO_HANDLER, "map-response", {
+						requestId: eventDetail.requestId,
+						error: "Invalid coordinates",
+					});
 				}
 			},
 		);
